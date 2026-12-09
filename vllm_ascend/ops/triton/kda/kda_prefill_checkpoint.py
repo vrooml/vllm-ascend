@@ -7,14 +7,12 @@ from itertools import accumulate
 
 import numpy as np
 import torch
-import triton
-import triton.language as tl
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
 from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_ascend.device.device_config import is_310p, is_950
 from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states, scatter_states
-from vllm_ascend.ops.triton.kda.c32_input_pack import pack_c32_inputs
+from vllm_ascend.ops.triton.kda.c32_input_pack import pack_c32_inputs_torch
 
 
 KDA_CHECKPOINT_MAX_TOKENS = 131072
@@ -28,6 +26,7 @@ class C32CheckpointPlan:
     prefix_rows: torch.Tensor
     suffix_rows: torch.Tensor
     checkpoint_slots: torch.Tensor
+    cache_write_rows: torch.Tensor | None
     suffix_requests: torch.Tensor
     all_requests_split: bool
 
@@ -65,11 +64,24 @@ def build_plan(checkpoint, prefill_starts, num_decodes, device):
     prefixes = np.concatenate(prefix_spans)
     suffixes = np.concatenate(suffix_spans)
     permutation = device_index(np.concatenate((prefixes, suffixes)))
+    checkpoint_slots = checkpoint.state_indices.index_select(0, device_index(checkpoint_rows))
+    # Compact null cache slots during metadata build, once for all KDA layers
+    # using this plan. A tail still needs its state even if it has no cache slot.
+    cache_write_rows = (checkpoint_slots > 0).nonzero(as_tuple=True)[0]
+    if cache_write_rows.numel() == checkpoint_slots.numel():
+        cache_write_rows = None
+    else:
+        checkpoint_slots = checkpoint_slots.index_select(0, cache_write_rows)
     return C32CheckpointPlan(
-        tuple(accumulate(prefix_lengths, initial=0)), tuple(accumulate(suffix_lengths, initial=0)),
-        permutation, permutation[:prefixes.size], permutation[prefixes.size:],
-        checkpoint.state_indices.index_select(0, device_index(checkpoint_rows)), device_index(suffix_requests),
-        len(prefix_lengths) == len(suffix_lengths),
+        prefix_cu=tuple(accumulate(prefix_lengths, initial=0)),
+        suffix_cu=tuple(accumulate(suffix_lengths, initial=0)),
+        token_order=permutation,
+        prefix_rows=permutation[:prefixes.size],
+        suffix_rows=permutation[prefixes.size:],
+        checkpoint_slots=checkpoint_slots,
+        cache_write_rows=cache_write_rows,
+        suffix_requests=device_index(suffix_requests),
+        all_requests_split=len(prefix_lengths) == len(suffix_lengths),
     )
 
 
@@ -81,32 +93,15 @@ def save_conv_checkpoint(checkpoint, raw_qkv, conv_state, starts, width):
     )
 
 
-@triton.jit
-def _checkpoint_states(
-    prefix, suffix_initial, state_pool, cp_slots, suffix_requests,
-    pool_stride, WIDTH: tl.constexpr, BLOCK: tl.constexpr,
-):
-    request = tl.program_id(1)
-    columns = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    prefix_request = tl.load(suffix_requests + request).to(tl.int64)
-    slot = tl.load(cp_slots + request).to(tl.int64)
-    state = tl.load(prefix + prefix_request * WIDTH + columns, columns < WIDTH, other=0)
-    rounded = state.to(state_pool.dtype.element_ty)
-    tl.store(state_pool + slot * pool_stride + columns, rounded, (slot > 0) & (columns < WIDTH))
-    # Match the previous pair of scheduler steps, whose intermediate state was
-    # written to the cache dtype and loaded back as float32.
-    tl.store(suffix_initial + request.to(tl.int64) * WIDTH + columns, rounded, columns < WIDTH)
-
-
 def continue_from_checkpoints(prefix_state, state_pool, plan):
-    suffix_count = plan.suffix_requests.numel()
-    suffix_initial = prefix_state.new_empty((suffix_count, *prefix_state.shape[1:]))
-    width = prefix_state[0].numel()
-    _checkpoint_states[(triton.cdiv(width, 2048), suffix_count)](
-        prefix_state, suffix_initial, state_pool, plan.checkpoint_slots, plan.suffix_requests,
-        state_pool.stride(0), WIDTH=width, BLOCK=2048,
-    )
-    return suffix_initial
+    # Round through the cache dtype as in two separate scheduler steps.
+    rounded_state = prefix_state.index_select(0, plan.suffix_requests).to(state_pool.dtype)
+    if plan.checkpoint_slots.numel():
+        cache_state = rounded_state
+        if plan.cache_write_rows is not None:
+            cache_state = rounded_state.index_select(0, plan.cache_write_rows)
+        scatter_states(state_pool, cache_state, plan.checkpoint_slots)
+    return rounded_state.to(prefix_state.dtype)
 
 
 def checkpoint_chunk_kda(
@@ -118,8 +113,8 @@ def checkpoint_chunk_kda(
         has_initial = has_initial[chunk.keep_meta]
     assert plan.prefix_cu[-1] + plan.suffix_cu[-1] == q.shape[1]
     assert len(plan.prefix_cu) == state_indices.numel() + 1
-    prefix_inputs = pack_c32_inputs(q, k, v, gate, beta, plan.prefix_rows)
-    tail_inputs = pack_c32_inputs(q, k, v, gate, beta, plan.suffix_rows)
+    prefix_inputs = pack_c32_inputs_torch(q, k, v, gate, beta, plan.prefix_rows)
+    tail_inputs = pack_c32_inputs_torch(q, k, v, gate, beta, plan.suffix_rows)
     state = gather_initial_states(pool, state_indices, has_initial).float().contiguous()
     prefix_out, prefix_state = c32(prefix_inputs, state, plan.prefix_cu, a_log, dt_bias, lower_bound)
     tail_initial = continue_from_checkpoints(prefix_state, pool, plan)
