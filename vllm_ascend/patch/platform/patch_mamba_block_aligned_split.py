@@ -163,21 +163,21 @@ def _mamba_block_aligned_split(
                     and getattr(kv_transfer_config, "kv_role", None) == "kv_producer"
                     and scheduled_end >= request.num_prompt_tokens
                 ):
-                    from vllm.v1.kv_cache_interface import (
-                        get_mamba_prefill_checkpoint_position,
-                        is_mamba_prefill_checkpoint_valid,
+                    from vllm.model_executor.layers.mamba.checkpoint import (
+                        compute_mamba_prefill_checkpoints,
                     )
 
-                    alignment = self.kv_cache_manager.coordinator._cache_hit_alignment_tokens
-                    boundary = get_mamba_prefill_checkpoint_position(
-                        scheduled_end, alignment, False,
+                    checkpoint_offsets, _ = compute_mamba_prefill_checkpoints(
+                        [scheduled_end],
+                        [num_new_tokens],
+                        hash_block_size=self.hash_block_size,
+                        mamba_block_size=block_size,
+                        checkpoint_alignment=self.mamba_prefill_checkpoint_alignment,
+                        drop_eagle_block=False,
+                        cache_hit_alignment_tokens=self.kv_cache_manager.coordinator._cache_hit_alignment_tokens,
                         num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
                     )
-                    internal_checkpoint = boundary == last_cache_position and is_mamba_prefill_checkpoint_valid(
-                        query_start=num_computed_tokens, query_end=scheduled_end,
-                        checkpoint_position=boundary, hash_block_size=self.hash_block_size,
-                        mamba_block_size=block_size, checkpoint_alignment=self.mamba_prefill_checkpoint_alignment,
-                    )
+                    internal_checkpoint = checkpoint_offsets[0] == last_cache_position - num_computed_tokens
                 if not internal_checkpoint:
                     num_new_tokens = last_cache_position - num_computed_tokens
 

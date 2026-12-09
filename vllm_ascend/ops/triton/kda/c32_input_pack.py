@@ -33,6 +33,20 @@ def _pack_c32(
     tl.store(beta_out + rows[:, None] * HEADS + heads[None, :], beta_row.to(tl.float32), mask)
 
 
+def pack_c32_inputs_torch(q, k, v, raw_gate, raw_beta, row_indices=None):
+    if row_indices is not None:
+        q, k, v, raw_gate, raw_beta = (
+            tensor.index_select(1, row_indices) for tensor in (q, k, v, raw_gate, raw_beta)
+        )
+    return (
+        q.contiguous(),
+        k.contiguous(),
+        v.contiguous(),
+        raw_gate.float().contiguous(),
+        raw_beta.float().contiguous(),
+    )
+
+
 def pack_c32_inputs(q, k, v, raw_gate, raw_beta, row_indices=None):
     """Keep the original adapter for inputs outside the fused layout contract."""
     vectors = (q, k, v, raw_gate)
@@ -54,9 +68,7 @@ def pack_c32_inputs(q, k, v, raw_gate, raw_beta, row_indices=None):
         and raw_gate.dtype == raw_beta.dtype == torch.float32
     )
     if not layout_supported or (already_packed and row_indices is None):
-        if row_indices is not None:
-            q, k, v, raw_gate, raw_beta = (x.index_select(1, row_indices) for x in (*vectors, raw_beta))
-        return q.contiguous(), k.contiguous(), v.contiguous(), raw_gate.float().contiguous(), raw_beta.float().contiguous()
+        return pack_c32_inputs_torch(q, k, v, raw_gate, raw_beta, row_indices)
 
     _, tokens, heads, dim = q.shape
     if row_indices is not None:
